@@ -1,0 +1,417 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+    <meta charset="UTF-8">
+    <title>סימולטור גלריית קוביה לבנה</title>
+    <style>
+        html, body { width: 100vw; height: 100vh; margin: 0; padding: 0; overflow: hidden; font-family: sans-serif; background: #111; direction: rtl; }
+        #menu-sidebar { position: absolute; top: 0; right: 0; width: 300px; height: 100vh; background: #f0f0f0; padding: 20px; border-left: 2px solid #ccc; z-index: 100; overflow-y: auto; box-sizing: border-box; }
+        #canvas-container { position: absolute; top: 0; left: 0; right: 300px; bottom: 0; cursor: grab; background: #222; }
+        #canvas-container:active { cursor: grabbing; }
+        #canvas-container canvas { display: block; width: 100% !important; height: 100% !important; }
+        button { cursor: pointer; padding: 10px; font-weight: bold; border: 1px solid #999; border-radius: 4px; background: #fff; margin: 3px; width: 100%; display: block; box-sizing: border-box; }
+        button.active { background: #333; color: #fff; border-color: #000; }
+    </style>
+</head>
+<body>
+
+<div id="menu-sidebar">
+    <h2>ניהול גלריה</h2>
+    <div id="status-box" style="background: #e2f0d9; color: #385723; padding: 8px; margin-bottom: 15px; border-radius: 4px; font-weight: bold; text-align: center;">מערכת פעילה תקין</div>
+    <button id="btnAuto" class="active" onclick="setMode('auto')">סידור אוטומטי</button>
+    <button id="btnManual" onclick="setMode('manual')">עריכה ידנית</button>
+    
+    <div style="margin-top:20px;">
+        <strong>הוסף תמונה לקיר:</strong>
+        <button onclick="triggerAdd('north')">צפון</button>
+        <button onclick="triggerAdd('east')">מזרח</button>
+        <button onclick="triggerAdd('west')">מערב</button>
+        <button onclick="triggerAdd('south-left')">דרום שמאל</button>
+        <button onclick="triggerAdd('south-right')">דרום ימין</button>
+    </div>
+
+    <div style="margin-top:20px;">
+        <button onclick="saveProject()" style="background: #e0e0e0;">שמור פרויקט (data.js)</button>
+    </div>
+</div>
+
+<input type="file" id="fileInput" accept="image/*" style="display:none;">
+<div id="canvas-container"></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+
+<!-- טעינת נתונים חיצונית עם מגננת גיבוי אם הקובץ עדיין לא קיים -->
+<script src="data.js" onerror="window.projectData = [];"></script>
+
+<script>
+    let scene, camera, renderer, raycaster, mouse;
+    let walls = [], images = [], selected = null, mode = 'auto', isDragging = false;
+    let dragOffset = new THREE.Vector2();
+    let container, sidebar;
+
+    let isCameraRotating = false;
+    let mouseX = 0, mouseY = 0;
+    let cameraAngleX = 0, cameraAngleY = 0.2, cameraRadius = 10;
+    let currentTargetWall = 'north';
+
+    const roomWidth = 12;
+    const roomDepth = 8;
+    const roomHeight = 5;
+
+    window.addEventListener('DOMContentLoaded', () => {
+        try {
+            container = document.getElementById('canvas-container');
+            sidebar = document.getElementById('menu-sidebar');
+            
+            if (typeof THREE === 'undefined') {
+                throw new Error("ספרית Three.js לא נטענה מהרשת.");
+            }
+            
+            const fileInput = document.getElementById('fileInput');
+            fileInput.onchange = (e) => {
+                const file = e.target.files[0];
+                if (!file) return;
+                const reader = new FileReader();
+                reader.onload = (ev) => {
+                    const img = new Image();
+                    img.onload = () => {
+                        const canvas = document.createElement('canvas');
+                        let maxDim = 1600;
+                        let w = img.width;
+                        let h = img.height;
+                        if (w > maxDim || h > maxDim) {
+                            if (w > h) { h = Math.round((h * maxDim) / w); w = maxDim; }
+                            else { w = Math.round((w * maxDim) / h); h = maxDim; }
+                        }
+                        canvas.width = w;
+                        canvas.height = h;
+                        const ctx = canvas.getContext('2d');
+                        ctx.drawImage(img, 0, 0, w, h);
+                        const optimizedDataUrl = canvas.toDataURL('image/jpeg', 0.9);
+                        addImageToScene(optimizedDataUrl, currentTargetWall);
+                    };
+                    img.src = ev.target.result;
+                };
+                reader.readAsDataURL(file);
+                fileInput.value = '';
+            };
+
+            init();
+            animate();
+        } catch (err) {
+            console.error("שגיאת אתחול:", err);
+            const statusBox = document.getElementById('status-box');
+            statusBox.style.background = "#fce4d6";
+            statusBox.style.color = "#c65911";
+            statusBox.innerText = "שגיאה: " + err.message;
+        }
+    });
+
+    function init() {
+        scene = new THREE.Scene();
+        scene.background = new THREE.Color(0x2a2a2a);
+        
+        scene.add(new THREE.AmbientLight(0xffffff, 0.8));
+        
+        const dirLight = new THREE.DirectionalLight(0xffffff, 0.4);
+        dirLight.position.set(0, 8, 4);
+        scene.add(dirLight);
+        
+        const width = container.clientWidth;
+        const height = container.clientHeight;
+
+        camera = new THREE.PerspectiveCamera(75, width / height, 0.1, 1000);
+        updateCameraPosition();
+        
+        renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(width, height);
+        renderer.setPixelRatio(window.devicePixelRatio);
+        container.appendChild(renderer.domElement);
+        
+        raycaster = new THREE.Raycaster();
+        mouse = new THREE.Vector2();
+
+        const floorGeo = new THREE.PlaneGeometry(roomWidth, roomDepth);
+        const floorMat = new THREE.MeshBasicMaterial({ color: 0xdcdcdc, side: THREE.DoubleSide });
+        const floor = new THREE.Mesh(floorGeo, floorMat);
+        floor.rotation.x = Math.PI / 2;
+        floor.position.set(0, -roomHeight / 2, 0);
+        scene.add(floor);
+
+        createWall('north', 0, 0, -roomDepth / 2, 0, roomWidth, roomHeight);
+        createWall('east', roomWidth / 2, 0, 0, -Math.PI / 2, roomDepth, roomHeight);
+        createWall('west', -roomWidth / 2, 0, 0, Math.PI / 2, roomDepth, roomHeight);
+        createWall('south-left', -4, 0, roomDepth / 2, Math.PI, 4, roomHeight);
+        createWall('south-right', 4, 0, roomDepth / 2, Math.PI, 4, roomHeight);
+
+        if (typeof window.projectData !== 'undefined' && Array.isArray(window.projectData)) {
+            window.projectData.forEach(item => addImageToScene(item.src, item.wall, item.pos, item.scale));
+        }
+
+        renderer.domElement.addEventListener('pointerdown', onPointerDown);
+        window.addEventListener('pointermove', onPointerMove);
+        window.addEventListener('pointerup', onPointerUp);
+        window.addEventListener('wheel', onWheel, { passive: false });
+        window.addEventListener('keydown', onKey);
+        window.addEventListener('resize', onWindowResize);
+    }
+
+    function updateCameraPosition() {
+        camera.position.x = cameraRadius * Math.sin(cameraAngleX) * Math.cos(cameraAngleY);
+        camera.position.y = cameraRadius * Math.sin(cameraAngleY);
+        camera.position.z = cameraRadius * Math.cos(cameraAngleX) * Math.cos(cameraAngleY);
+        camera.lookAt(0, 0, 0);
+    }
+
+    function createWall(name, x, y, z, rot, w, h) {
+        const geo = new THREE.PlaneGeometry(w, h);
+        const mat = new THREE.MeshBasicMaterial({ color: 0xffffff, side: THREE.DoubleSide });
+        const wall = new THREE.Mesh(geo, mat);
+        
+        const edges = new THREE.EdgesGeometry(geo);
+        const line = new THREE.LineSegments(edges, new THREE.LineBasicMaterial({ color: 0xcccccc }));
+        wall.add(line);
+
+        wall.position.set(x, y, z); 
+        wall.rotation.y = rot; 
+        wall.name = name;
+        scene.add(wall); 
+        walls.push(wall);
+    }
+
+    function setMode(m) {
+        mode = m;
+        document.getElementById('btnAuto').className = (mode === 'auto') ? 'active' : '';
+        document.getElementById('btnManual').className = (mode === 'manual') ? 'active' : '';
+        deselect();
+    }
+
+    function deselect() {
+        if(selected) selected.material.color.set(0xffffff);
+        selected = null; isDragging = false;
+    }
+
+    function triggerAdd(w) { 
+        if (mode === 'manual') {
+            alert("הוספת תמונות מותרת אך ורק במצב סידור אוטומטי.");
+            return;
+        }
+        currentTargetWall = w;
+        document.getElementById('fileInput').click();
+    }
+
+    function addImageToScene(src, wallName, pos, scale) {
+        const wallMesh = scene.getObjectByName(wallName);
+        if (!wallMesh) return;
+        
+        new THREE.TextureLoader().load(src, (tex) => {
+            tex.generateMipmaps = true;
+            tex.minFilter = THREE.LinearMipmapLinearFilter;
+            tex.magFilter = THREE.LinearFilter;
+            if (renderer.capabilities.getMaxAnisotropy() > 0) {
+                tex.anisotropy = renderer.capabilities.getMaxAnisotropy();
+            }
+            tex.needsUpdate = true;
+            
+            const aspect = tex.image.width / tex.image.height;
+            const mesh = new THREE.Mesh(new THREE.PlaneGeometry(1.2 * aspect, 1.2), new THREE.MeshBasicMaterial({ map: tex, transparent: true, side: THREE.DoubleSide }));
+            mesh.userData = { wall: wallName, src: src, baseW: 1.2 * aspect, baseH: 1.2 };
+            wallMesh.add(mesh);
+            
+            images.push(mesh);
+
+            if(pos) { 
+                mesh.position.set(pos.x, pos.y, pos.z); 
+                mesh.scale.set(scale.x, scale.y, scale.z); 
+            } else { 
+                mesh.position.set(0, 0, 0.05); 
+                if(mode === 'auto') {
+                    arrangeWall(wallName);
+                }
+            }
+            clampToWall(mesh);
+        });
+    }
+
+    function arrangeWall(wallName) {
+        const wallImgs = images.filter(i => i.userData.wall === wallName);
+        if (wallImgs.length === 0) return;
+
+        const wallMesh = scene.getObjectByName(wallName);
+        const wallWidth = wallMesh.geometry.parameters.width;
+        const sidePadding = Math.min(0.8, wallWidth * 0.1);
+        const availableWidth = wallWidth - (sidePadding * 2);
+        const gap = wallImgs.length > 1 ? Math.min(0.3, availableWidth / (wallImgs.length * 4)) : 0;
+        
+        let totalImgBaseW = wallImgs.reduce((s, i) => s + i.userData.baseW, 0);
+        const totalGapsWidth = (wallImgs.length - 1) * gap;
+        
+        let scale = 1;
+        if (totalImgBaseW + totalGapsWidth > availableWidth) {
+            scale = Math.max(0.05, (availableWidth - totalGapsWidth) / totalImgBaseW);
+        }
+
+        let currentTotalW = (totalImgBaseW * scale) + totalGapsWidth;
+        let x = -currentTotalW / 2;
+
+        wallImgs.forEach(i => {
+            i.scale.set(scale, scale, 1);
+            let imgW = i.userData.baseW * scale;
+            i.position.set(x + imgW / 2, 0, 0.05);
+            x += imgW + gap;
+            clampToWall(i);
+        });
+    }
+
+    function clampToWall(mesh) {
+        const wall = mesh.parent;
+        const halfWallW = wall.geometry.parameters.width / 2;
+        const halfWallH = wall.geometry.parameters.height / 2;
+
+        const maxScaleX = wall.geometry.parameters.width / mesh.userData.baseW;
+        const maxScaleY = wall.geometry.parameters.height / mesh.userData.baseH;
+        let maxAllowedScale = Math.min(maxScaleX, maxScaleY);
+        if (maxAllowedScale < 0.05) maxAllowedScale = 0.05;
+
+        if (mesh.scale.x > maxAllowedScale) {
+            mesh.scale.set(maxAllowedScale, maxAllowedScale, 1);
+        }
+
+        const halfImgW = Math.min((mesh.userData.baseW * mesh.scale.x) / 2, halfWallW);
+        const halfImgH = Math.min((mesh.userData.baseH * mesh.scale.y) / 2, halfWallH);
+
+        const maxX = halfWallW - halfImgW;
+        const minX = -halfWallW + halfImgW;
+        const maxY = halfWallH - halfImgH;
+        const minY = -halfWallH + halfImgH;
+
+        mesh.position.x = Math.max(minX, Math.min(maxX, mesh.position.x));
+        mesh.position.y = Math.max(minY, Math.min(maxY, mesh.position.y));
+        mesh.position.z = 0.05;
+    }
+
+    function onPointerDown(e) {
+        const rect = renderer.domElement.getBoundingClientRect();
+        const width = rect.width;
+        const height = rect.height;
+        mouse.set(((e.clientX - rect.left) / width) * 2 - 1, -((e.clientY - rect.top) / height) * 2 + 1);
+        
+        if (mode === 'manual') {
+            raycaster.setFromCamera(mouse, camera);
+            const intersects = raycaster.intersectObjects(images);
+            if (intersects.length > 0) {
+                if(selected) selected.material.color.set(0xffffff);
+                selected = intersects[0].object; 
+                selected.material.color.set(0xff0000);
+                isDragging = true; 
+                
+                let plane = new THREE.Plane().setFromNormalAndCoplanarPoint(new THREE.Vector3(0,0,1).applyQuaternion(selected.parent.quaternion), selected.parent.getWorldPosition(new THREE.Vector3()));
+                let intersection = new THREE.Vector3();
+                raycaster.ray.intersectPlane(plane, intersection);
+                let localClick = selected.parent.worldToLocal(intersection);
+                dragOffset.set(localClick.x - selected.position.x, localClick.y - selected.position.y);
+                return;
+            }
+        }
+        
+        isCameraRotating = true;
+        mouseX = e.clientX;
+        mouseY = e.clientY;
+    }
+
+    function onPointerMove(e) {
+        const rect = renderer.domElement.getBoundingClientRect();
+        const width = rect.width;
+        const height = rect.height;
+
+        if (isDragging && selected) {
+            mouse.set(((e.clientX - rect.left) / width) * 2 - 1, -((e.clientY - rect.top) / height) * 2 + 1);
+            raycaster.setFromCamera(mouse, camera);
+            let plane = new THREE.Plane().setFromNormalAndCoplanarPoint(new THREE.Vector3(0,0,1).applyQuaternion(selected.parent.quaternion), selected.parent.getWorldPosition(new THREE.Vector3()));
+            let intersection = new THREE.Vector3();
+            if(raycaster.ray.intersectPlane(plane, intersection)) {
+                let localPos = selected.parent.worldToLocal(intersection);
+                selected.position.set(localPos.x - dragOffset.x, localPos.y - dragOffset.y, 0.05);
+                clampToWall(selected);
+            }
+        } else if (isCameraRotating) {
+            let deltaX = e.clientX - mouseX;
+            let deltaY = e.clientY - mouseY;
+            cameraAngleX -= deltaX * 0.005;
+            cameraAngleY = Math.max(-1.2, Math.min(1.2, cameraAngleY + deltaY * 0.005));
+            mouseX = e.clientX;
+            mouseY = e.clientY;
+            updateCameraPosition();
+        }
+    }
+
+    function onPointerUp() { 
+        isDragging = false; 
+        isCameraRotating = false; 
+    }
+
+    function onWheel(e) {
+        e.preventDefault();
+        cameraRadius += e.deltaY * 0.005;
+        cameraRadius = Math.max(1.0, Math.min(25.0, cameraRadius));
+        updateCameraPosition();
+    }
+
+    function onKey(e) {
+        if(e.key === 'Escape') deselect();
+        if(mode !== 'manual' || !selected) return;
+        if(e.key === '+') { selected.scale.multiplyScalar(1.1); clampToWall(selected); }
+        if(e.key === '-') { selected.scale.multiplyScalar(0.9); clampToWall(selected); }
+        if(e.key === 'Delete') {
+            selected.geometry.dispose();
+            if (selected.material.map) selected.material.map.dispose();
+            selected.material.dispose();
+            selected.parent.remove(selected);
+            images = images.filter(i => i !== selected);
+            selected = null;
+        }
+    }
+
+    function onWindowResize() {
+        if (!container || !sidebar) return;
+        const width = container.clientWidth;
+        const height = container.clientHeight;
+        camera.aspect = width / height;
+        camera.updateProjectionMatrix();
+        renderer.setSize(width, height);
+    }
+
+    function animate() { 
+        requestAnimationFrame(animate); 
+        if(renderer && scene && camera) renderer.render(scene, camera); 
+    }
+
+    function saveProject() {
+        try {
+            const data = images.map(i => ({ 
+                src: i.userData.src, 
+                wall: i.userData.wall, 
+                pos: {x:i.position.x, y:i.position.y, z:i.position.z}, 
+                scale: {x:i.scale.x, y:i.scale.y, z:i.scale.z} 
+            }));
+            
+            const jsonStr = JSON.stringify(data, null, 2);
+            const fileContent = `window.projectData = ${jsonStr};`;
+            
+            const blob = new Blob([fileContent], { type: 'application/javascript;charset=utf-8' });
+            const url = URL.createObjectURL(blob);
+            const link = document.createElement('a');
+            link.href = url;
+            link.download = 'data.js';
+            document.body.appendChild(link);
+            link.click();
+            document.body.removeChild(link);
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+        } catch (err) {
+            console.error("שגיאה בשמירת הפרויקט:", err);
+            alert("שגיאה בשמירת הפרויקט: " + err.message);
+        }
+    }
+</script>
+</body>
+</html>
